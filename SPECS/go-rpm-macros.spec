@@ -17,20 +17,42 @@ Version:   3.0.9
 # make Go devel packages archful
 %global gopath          %{_datadir}/gocode
 
+# whether to bundle golist or require it as a dependency
+%global bundle_golist 1
+
+%if 0%{?bundle_golist}
+# do not create debuginfo packages when we add a build section
+%global debug_package %{nil}
+%global golist_version 0.10.1
+%global golist_builddir %{_builddir}/golist-%{golist_version}/_build
+%global golist_goipath pagure.io/golist
+# where to bundle the golist executable
+%global golist_execdir %{_libexecdir}/go-rpm-macros/
+# define gobuild to avoid this package requiring itself to build
+%define gobuild(o:) GO111MODULE=off go build -buildmode pie -compiler gc -tags="rpm_crashtraceback ${BUILDTAGS:-}" -ldflags "${LDFLAGS:-} -B 0x$(head -c20 /dev/urandom|od -An -tx1|tr -d ' \\n') -extldflags '-Wl,-z,relro -Wl,-z,now -specs=/usr/lib/rpm/redhat/redhat-hardened-ld '" -a -v %{?**};
+%endif
+
 ExclusiveArch: %{golang_arches} %{gccgo_arches}
 
 Name:      go-rpm-macros
-Release:   8%{?dist}
+Release:   9%{?dist}
 Summary:   Build-stage rpm automation for Go packages
 
 License:   GPLv3+
 URL:       %{forgeurl}
-Source:    %{forgesource}
+Source0:   %{forgesource}
+%if 0%{?bundle_golist}
+Source1:   https://pagure.io/golist/archive/v%{golist_version}/golist-%{golist_version}.tar.gz
+%endif
 
 Requires:  go-srpm-macros = %{version}-%{release}
 Requires:  go-filesystem  = %{version}-%{release}
 
-Patch0: remove-fedora-dependency-automation.patch
+%if 0%{?bundle_golist}
+BuildRequires: golang
+%else
+Requires:  golist
+%endif
 
 %ifarch %{golang_arches}
 Requires:  golang
@@ -45,6 +67,12 @@ Provides:  compiler(gcc-go)
 Provides:  compiler(go-compiler) = 1
 Obsoletes: go-compilers-gcc-go-compiler < %{version}-%{release}
 %endif
+
+Patch0: update-default-gobuild-args.patch
+# Replace golang-github-urfave-cli with a minimal
+# command line parser backend to bootstrap golist
+# without dependencies.
+Patch1: golist-bootstrap-cli-no-vendor.patch
 
 %description
 This package provides build-stage rpm automation to simplify the creation of Go
@@ -88,45 +116,48 @@ This package contains documented rpm spec templates showcasing how to use the
 macros provided by go-rpm-macros to create Go packages.
 
 %prep
-
 %forgesetup
 
-# remove fedora-specific macros and templates
 %patch0 -p1
-DELETE_FILES=$(
-  cat << EOF
-    bin/go-rpm-integration
-    rpm/fileattrs/gobundled.attr
-    rpm/fileattrs/gosymlink.attr
-    rpm/gobundled.prov
-    rpm/gosymlink.deps
-    rpm/macros.d/macros.go-compilers-golang-nopie
-    rpm/macros.d/macros.go-compilers-golang-pie
-    rpm/macros.d/macros.go-rpm.internal
-    templates/rpm/spectemplate-go-0-source-minimal.spec
-    templates/rpm/spectemplate-go-1-source-full.spec
-    templates/rpm/spectemplate-go-2-alternative-import-path-minimal.spec
-    templates/rpm/spectemplate-go-3-alternative-import-path-full.spec
-    templates/rpm/spectemplate-go-4-binary-minimal.spec
-    templates/rpm/spectemplate-go-5-binary-full.spec
-    templates/rpm/spectemplate-go-6-multi.spec
-    templates/rpm/spectemplate-go-7-manual.spec
-EOF
-)
-for i in $DELETE_FILES; do
-  rm --interactive=never $i
-done
-# these directories should now be empty
-rmdir -p bin templates/rpm
 
 %writevars -f rpm/macros.d/macros.go-srpm golang_arches gccgo_arches gopath
-if ls templates/rpm/*\.spec; then
-  for template in templates/rpm/*\.spec ; do
-    target=$(echo "${template}" | sed "s|^\(.*\)\.spec$|\1-bare.spec|g")
-    grep -v '^#' "${template}" > "${target}"
-    touch -r "${template}" "${target}"
-  done
+for template in templates/rpm/*\.spec ; do
+  target=$(echo "${template}" | sed "s|^\(.*\)\.spec$|\1-bare.spec|g")
+  grep -v '^#' "${template}" > "${target}"
+  touch -r "${template}" "${target}"
+done
+
+# unpack golist and patch
+%if 0%{?bundle_golist}
+pushd %{_builddir}
+tar -xf %{_sourcedir}/golist-%{golist_version}.tar.gz
+cd golist-%{golist_version}
+%patch1 -p1
+cp %{_builddir}/golist-%{golist_version}/LICENSE %{_builddir}/go-rpm-macros-%{version}/LICENSE-golist
+popd
+
+# create directory structure for a Go build
+if [[ ! -e %{golist_builddir}/bin ]]; then
+  install -m 0755 -vd %{golist_builddir}/bin
+  export GOPATH=%{golist_builddir}:${GOPATH:+${GOPATH}:}/usr/share/gocode
 fi
+if [[ ! -e %{golist_builddir}/src/%{golist_goipath} ]]; then
+  install -m 0755 -vd %{golist_builddir}/src/pagure.io
+  ln -sf $(dirname %{golist_builddir}) %{golist_builddir}/src/%{golist_goipath}
+
+fi
+%endif
+
+%build
+# build golist
+%if 0%{?bundle_golist}
+pushd %{golist_builddir}/src/%{golist_goipath}
+export GOPATH=%{golist_builddir}:${GOPATH:+${GOPATH}:}/usr/share/gocode
+for cmd in cmd/* ; do
+  %gobuild -o %{golist_builddir}/bin/$(basename $cmd) %{golist_goipath}/$cmd
+done
+popd
+%endif
 
 %install
 # Some of those probably do not work with gcc-go right now
@@ -142,6 +173,9 @@ if ls templates/rpm/*\.spec; then
                         %{buildroot}%{_spectemplatedir}
 fi
 
+install -m 0755 -vd   %{buildroot}%{_bindir}
+install -m 0755 bin/* %{buildroot}%{_bindir}
+
 install -m 0755 -vd   %{buildroot}%{rpmmacrodir}
 install -m 0644 -vp   rpm/macros.d/macros.go-* \
                       %{buildroot}%{rpmmacrodir}
@@ -154,6 +188,8 @@ install -m 0644 -vp   rpm/lua/rpm/*lua \
 install -m 0755 -vd   %{buildroot}%{_rpmconfigdir}/fileattrs
 install -m 0644 -vp   rpm/fileattrs/*.attr \
                       %{buildroot}%{_rpmconfigdir}/fileattrs/
+install -m 0755 -vp   rpm/*\.{prov,deps} \
+                      %{buildroot}%{_rpmconfigdir}/
 
 %ifarch %{golang_arches}
 install -m 0644 -vp   rpm/macros.d/macros.go-compilers-golang \
@@ -165,13 +201,27 @@ install -m 0644 -vp   rpm/macros.d/macros.go-compilers-gcc \
                       %{buildroot}%{_rpmconfigdir}/macros.d/macros.go-compiler-gcc
 %endif
 
+# install golist
+%if 0%{?bundle_golist}
+install -m 0755 -vd                     %{buildroot}%{golist_execdir}
+install -m 0755 -vp %{golist_builddir}/bin/* %{buildroot}%{golist_execdir}/
+sed -i "s,golist,%{golist_execdir}/golist,g" %{buildroot}%{_bindir}/go-rpm-integration
+%endif
+
 %files
-%license LICENSE.txt
+%license LICENSE.txt LICENSE-golist
 %doc README.md
+%{_bindir}/*
 %{_rpmconfigdir}/fileattrs/*.attr
+%{_rpmconfigdir}/*.prov
+%{_rpmconfigdir}/*.deps
 %{_rpmconfigdir}/macros.d/macros.go-rpm*
 %{_rpmconfigdir}/macros.d/macros.go-compiler*
 %{_rpmluadir}/fedora/rpm/*.lua
+# package golist
+%if 0%{?bundle_golist}
+%{golist_execdir}/golist
+%endif
 
 %files -n go-srpm-macros
 %license LICENSE.txt
@@ -189,13 +239,19 @@ install -m 0644 -vp   rpm/macros.d/macros.go-compilers-gcc \
 # https://src.fedoraproject.org/rpms/redhat-rpm-config/pull-request/51
 %dir %{dirname:%{_spectemplatedir}}
 %dir %{_spectemplatedir}
+%{_spectemplatedir}/*.spec
 
 %changelog
+* Tue Jan 18 2022 David Benoit <dbenoit@redhat.com> 3.0.9-9
+- Delete remove-fedora-dependency-automation.patch
+- Bundle golist in /usr/libexec
+- Related: rhbz#2043107
+
 * Mon Aug 09 2021 Mohan Boddu <mboddu@redhat.com>
 - Rebuilt for IMA sigs, glibc 2.34, aarch64 flags
   Related: rhbz#1991688
 
-* Wed Aug 03 2021 David Benoit <dbenoit@redhat.com> 3.0.9-7
+* Tue Aug 03 2021 David Benoit <dbenoit@redhat.com> 3.0.9-7
 - Escape quotation marks in gobuildflags
 - Resolves: rhbz#1988717
 
